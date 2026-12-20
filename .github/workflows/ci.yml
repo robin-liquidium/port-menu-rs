@@ -1,0 +1,25 @@
+name: Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v6
+      - name: Verify Rust toolchain
+        run: |
+          rustc --version
+          cargo --version
+      - run: cargo test --workspace
+      - run: python3 -m unittest discover -s scripts/tests -p 'test_*.py'
+      - run: python3 -m py_compile scripts/*.py
+      - run: python3 scripts/release.py --check-metadata
+      - run: ./scripts/build-app.sh
+      - run: python3 scripts/release.py --verify-dmg

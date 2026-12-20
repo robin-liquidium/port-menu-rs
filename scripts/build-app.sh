@@ -17,10 +17,14 @@ printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 IDENTITY="${CODE_SIGN_IDENTITY:--}"
 if [[ "$IDENTITY" == "-" ]]; then
-  codesign --force --deep --sign - "$APP"
+  codesign --force --sign - "$APP/Contents/MacOS/port-menu-ui"
+  codesign --force --sign - "$APP/Contents/MacOS/port-menu"
+  codesign --force --sign - "$APP"
 else
-  codesign --force --deep --options runtime --timestamp --sign "$IDENTITY" "$APP"
+  codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP/Contents/MacOS/port-menu-ui"
+  codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP/Contents/MacOS/port-menu"
+  codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP"
 fi
 
-codesign --verify --deep --strict "$APP"
+codesign --verify --deep --strict --verbose=2 "$APP"
 echo "Built and signed: $PWD/$APP ($(du -sh "$APP" | awk '{print $1}'))"
