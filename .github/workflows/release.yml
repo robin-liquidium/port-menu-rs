@@ -31,11 +31,19 @@ jobs:
           REQUESTED: ${{ inputs.tag }}
           PUSH_TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
         run: |
+          set -euo pipefail
           tag="${REQUESTED:-$PUSH_TAG}"
           if [ -z "$tag" ]; then
             tag="$(gh api --paginate --slurp 'repos/robin-liquidium/port-menu-rs/releases?per_page=100' | jq -r '[.[][] | select(.draft)] | first | .tag_name // empty')"
           fi
           if [[ -n "$tag" && ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then exit 2; fi
+          if [ -n "$tag" ]; then
+            status="$(gh api "repos/robin-liquidium/port-menu-rs/compare/main...refs/tags/$tag" --jq '.status')"
+            if [[ "$status" != "identical" && "$status" != "behind" ]]; then
+              echo "Refusing to release $tag: commit is not on main (status=$status)" >&2
+              exit 1
+            fi
+          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
   release:
@@ -46,14 +54,23 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       CODE_SIGN_IDENTITY: "Developer ID Application: Robin Obermaier (5S5288W3R7)"
-      APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
-      APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
       RELEASE_TAG: ${{ needs.select.outputs.tag }}
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ needs.select.outputs.tag }}
+          ref: refs/tags/${{ needs.select.outputs.tag }}
           fetch-depth: 0
+      - name: Verify tag is on main before loading secrets
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          tag_commit="$(git rev-list -n 1 "refs/tags/$RELEASE_TAG")"
+          head_commit="$(git rev-parse HEAD)"
+          if [ "$tag_commit" != "$head_commit" ]; then
+            echo "Checkout HEAD does not match refs/tags/$RELEASE_TAG" >&2
+            exit 1
+          fi
+          git merge-base --is-ancestor "$head_commit" origin/main
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Load signing credentials
@@ -61,8 +78,14 @@ jobs:
           MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
           APP_STORE_CONNECT_KEY_P8_BASE64: ${{ secrets.APP_STORE_CONNECT_KEY_P8_BASE64 }}
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
         run: python3 scripts/ci_credentials.py
-      - run: python3 scripts/release.py "$RELEASE_TAG"
+      - name: Run release state machine
+        env:
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+        run: python3 scripts/release.py "$RELEASE_TAG"
       - name: Clean up credentials
         if: always()
         run: |

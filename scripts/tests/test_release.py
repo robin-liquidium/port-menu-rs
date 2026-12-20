@@ -118,6 +118,30 @@ class ReleaseTests(unittest.TestCase):
             ci_credentials.load_credentials({"MACOS_CERTIFICATE_P12_BASE64": "abc"})
         self.assertIn("Missing Actions secret", str(ctx.exception))
 
+    def test_draft_with_submission_asset_and_missing_state_fails_closed(self):
+        draft = {
+            "draft": True,
+            "tag_name": "v1.0.1",
+            "assets": [{"name": "submission-app.zip", "id": 1}],
+        }
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            release, "OUT", Path(directory)
+        ), patch.object(
+            release, "read_metadata", return_value={"version": "1.0.1", "build": "2"}
+        ), patch.object(
+            release,
+            "call",
+            side_effect=[
+                "deadbeef",  # git rev-parse HEAD
+                "deadbeef",  # git rev-list -n 1 tag
+                "",  # git status --porcelain
+                "",  # git fetch origin main
+                "",  # git merge-base --is-ancestor
+            ],
+        ), patch.object(release, "lookup", return_value=draft):
+            with self.assertRaisesRegex(RuntimeError, "without release-state.json"):
+                release.advance("v1.0.1")
+
 
 if __name__ == "__main__":
     unittest.main()

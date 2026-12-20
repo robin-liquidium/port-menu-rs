@@ -337,10 +337,15 @@ def advance(tag: str) -> None:
             print("Draft created; rerun after GitHub finishes indexing it.")
             return
 
-    if any(asset["name"] == "release-state.json" for asset in current["assets"]):
+    asset_names = {asset["name"] for asset in current["assets"]}
+    if "release-state.json" in asset_names:
         state = json.loads(fetch(tag, "release-state.json").read_text(encoding="utf-8"))
         if state["commit"] != commit or state["version"] != version:
             raise ValueError("Draft belongs to another commit or version")
+    elif asset_names.intersection({"submission-app.zip", "submission-dmg.dmg"}):
+        raise RuntimeError(
+            "Draft already has submission assets without release-state.json; reconcile Apple state before continuing"
+        )
     else:
         state = {"commit": commit, "version": version, "build": metadata["build"], "phase": "build"}
         save(tag, state)
