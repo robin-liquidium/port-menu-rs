@@ -253,7 +253,7 @@ dependencies = [
 
 [[package]]
 name = "port-menu"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "libc",
  "port-menu-core",
@@ -262,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "port-menu-core"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "libc",
  "plist",
@@ -272,7 +272,7 @@ dependencies = [
 
 [[package]]
 name = "port-menu-ui"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "libc",
  "objc2",
