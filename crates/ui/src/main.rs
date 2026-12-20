@@ -86,7 +86,6 @@ fn schedule_ui_refresh() {
 }
 
 const TRANSIENT_CLOSE_BOUNCE_WINDOW: Duration = Duration::from_millis(250);
-const STATUS_BUTTON_HIT_MARGIN: f64 = 2.0;
 
 #[derive(Default, Debug, Clone, Copy)]
 struct PopoverToggleGuard {
@@ -117,19 +116,24 @@ impl PopoverToggleGuard {
         now: Instant,
         current_left_mouse_down_event_number: Option<isize>,
     ) -> bool {
-        let same_click_event = match (
+        let should_suppress = match (
             self.last_close_event_number,
             current_left_mouse_down_event_number,
         ) {
+            // When both the close and toggle action observed a LeftMouseDown event,
+            // suppress only if they are literally the same click.
             (Some(closed), Some(current)) => closed == current,
-            _ => false,
+            // Fallback for transient closes triggered without a LeftMouseDown currentEvent
+            // (e.g., global monitor or resign-key notification while clicking the status button).
+            _ => {
+                self.last_close_on_status_button
+                    && self.last_close_at.is_some_and(|closed_at| {
+                        now.saturating_duration_since(closed_at) < TRANSIENT_CLOSE_BOUNCE_WINDOW
+                    })
+            }
         };
-        let within_status_button_bounce = self.last_close_on_status_button
-            && self.last_close_at.is_some_and(|closed_at| {
-                now.saturating_duration_since(closed_at) < TRANSIENT_CLOSE_BOUNCE_WINDOW
-            });
 
-        if same_click_event || within_status_button_bounce {
+        if should_suppress {
             self.clear();
             return true;
         }
@@ -137,11 +141,11 @@ impl PopoverToggleGuard {
     }
 }
 
-fn point_in_rect_with_margin(point: CGPoint, rect: CGRect, margin: f64) -> bool {
-    point.x >= rect.origin.x - margin
-        && point.x <= rect.origin.x + rect.size.width + margin
-        && point.y >= rect.origin.y - margin
-        && point.y <= rect.origin.y + rect.size.height + margin
+fn point_in_rect(point: CGPoint, rect: CGRect) -> bool {
+    point.x >= rect.origin.x
+        && point.x <= rect.origin.x + rect.size.width
+        && point.y >= rect.origin.y
+        && point.y <= rect.origin.y + rect.size.height
 }
 
 struct ControllerIvars {
@@ -453,11 +457,7 @@ impl AppController {
         };
         let rect_in_window = button.convertRect_toView(button.bounds(), None);
         let rect_on_screen = window.convertRectToScreen(rect_in_window);
-        point_in_rect_with_margin(
-            NSEvent::mouseLocation(),
-            rect_on_screen,
-            STATUS_BUTTON_HIT_MARGIN,
-        )
+        point_in_rect(NSEvent::mouseLocation(), rect_on_screen)
     }
 
     fn apply_latest_state(&self) {
@@ -650,22 +650,21 @@ mod tests {
     }
 
     #[test]
-    fn point_in_rect_respects_margin() {
+    fn does_not_suppress_distinct_click_event_even_within_bounce_window() {
+        let mut guard = PopoverToggleGuard::default();
+        let t0 = Instant::now();
+        guard.record_will_close(t0, Some(42), true, false);
+
+        assert!(!guard.should_suppress_reopen(t0 + Duration::from_millis(20), Some(43)));
+    }
+
+    #[test]
+    fn point_in_rect_matches_exact_bounds() {
         let rect = CGRect::new(CGPoint::new(100.0, 900.0), CGSize::new(36.0, 22.0));
-        assert!(point_in_rect_with_margin(
-            CGPoint::new(118.0, 911.0),
-            rect,
-            STATUS_BUTTON_HIT_MARGIN
-        ));
-        assert!(point_in_rect_with_margin(
-            CGPoint::new(98.0, 900.0),
-            rect,
-            STATUS_BUTTON_HIT_MARGIN
-        ));
-        assert!(!point_in_rect_with_margin(
-            CGPoint::new(97.9, 900.0),
-            rect,
-            STATUS_BUTTON_HIT_MARGIN
-        ));
+        assert!(point_in_rect(CGPoint::new(118.0, 911.0), rect));
+        assert!(point_in_rect(CGPoint::new(100.0, 900.0), rect));
+        assert!(point_in_rect(CGPoint::new(136.0, 922.0), rect));
+        assert!(!point_in_rect(CGPoint::new(99.9, 900.0), rect));
+        assert!(!point_in_rect(CGPoint::new(136.1, 911.0), rect));
     }
 }
