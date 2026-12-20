@@ -33,3 +33,13 @@ The release workflow loads them into an ephemeral keychain inside `$RUNNER_TEMP`
    ```
 5. The `Release` workflow creates a draft release, submits the signed app archive and then the signed APFS DMG to Apple notarization, and persists submission IDs + SHA-256 digests in `release-state.json`. Scheduled runs resume any pending draft automatically without rebuilding or resubmitting pending artifacts.
 6. Once Apple accepts both submissions, the workflow staples and validates the app and DMG (`codesign`, `stapler`, `hdiutil verify`, `spctl`), uploads `Port-Menu-X.Y.Z-arm64.dmg`, `Port-Menu-arm64.dmg`, `Port-Menu-X.Y.Z-arm64.zip`, `Port-Menu-arm64.zip`, `notarization.json`, and `SHA256SUMS`, removes temporary submission archives, and publishes the release.
+
+## Recovery
+
+Only one draft release may be active at a time.
+
+- **Pending notarization (`app_pending` / `dmg_pending`):** Wait for the scheduled `Release` run (every 20 minutes) or trigger `workflow_dispatch` with `tag: vX.Y.Z`.
+- **Interrupted submission (`*_submitting`) or missing `release-state.json`:** Check `xcrun notarytool history` to see whether Apple received the submission. Either update and re-upload `release-state.json` with the existing submission ID and `*_pending` phase, or delete the incomplete draft release and re-run `workflow_dispatch` for the tag if no submission reached Apple.
+- **Rejected notarization (`*_rejected`):** Inspect `xcrun notarytool log <id>`, delete the rejected draft release, fix the issue on `main`, and cut a new patch version tag (never move a pushed tag).
+- **Tag pushed while another draft was pending:** Once the earlier draft publishes, trigger `workflow_dispatch` on the `Release` workflow with the waiting `tag` (`vX.Y.Z`).
+

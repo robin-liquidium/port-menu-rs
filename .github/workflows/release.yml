@@ -71,8 +71,11 @@ jobs:
             exit 1
           fi
           git merge-base --is-ancestor "$head_commit" origin/main
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - name: Verify Rust toolchain
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
       - name: Load signing credentials
         env:
           MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
