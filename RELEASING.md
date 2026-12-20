@@ -26,9 +26,10 @@ The release workflow loads them into an ephemeral keychain inside `$RUNNER_TEMP`
    python3 scripts/release.py --verify-dmg
    ```
 3. Merge to `main` and wait for the `Checks` workflow to pass on that commit.
-4. Create and push an immutable annotated tag matching `vMAJOR.MINOR.PATCH`:
+4. Fetch `origin/main` and create + push an immutable annotated tag on `origin/main` matching `vMAJOR.MINOR.PATCH`:
    ```bash
-   git tag -a vX.Y.Z -m "Port Menu vX.Y.Z"
+   git fetch origin main
+   git tag -a vX.Y.Z origin/main -m "Port Menu vX.Y.Z"
    git push origin vX.Y.Z
    ```
 5. The `Release` workflow creates a draft release, submits the signed app archive and then the signed APFS DMG to Apple notarization, and persists submission IDs + SHA-256 digests in `release-state.json`. Scheduled runs resume any pending draft automatically without rebuilding or resubmitting pending artifacts.
@@ -36,10 +37,10 @@ The release workflow loads them into an ephemeral keychain inside `$RUNNER_TEMP`
 
 ## Recovery
 
-Only one draft release may be active at a time.
+Only one draft release may be active at a time. Local `xcrun notarytool` commands require authentication via `--key <AuthKey.p8> --key-id <KEY_ID> --issuer <ISSUER_ID>` (or `--keychain-profile <PROFILE>`).
 
 - **Pending notarization (`app_pending` / `dmg_pending`):** Wait for the scheduled `Release` run (every 20 minutes) or trigger `workflow_dispatch` with `tag: vX.Y.Z`.
-- **Interrupted submission (`*_submitting`) or missing `release-state.json`:** Check `xcrun notarytool history` to see whether Apple received the submission. Either update and re-upload `release-state.json` with the existing submission ID and `*_pending` phase, or delete the incomplete draft release and re-run `workflow_dispatch` for the tag if no submission reached Apple.
-- **Rejected notarization (`*_rejected`):** Inspect `xcrun notarytool log <id>`, delete the rejected draft release, fix the issue on `main`, and cut a new patch version tag (never move a pushed tag).
+- **Interrupted submission (`*_submitting`) or missing `release-state.json`:** Check `xcrun notarytool history --key <p8> --key-id <id> --issuer <issuer>` to see whether Apple received the submission. Either reconstruct and upload `release-state.json` with `commit`, `version`, `phase` (`app_pending` or `dmg_pending`), and the verified `{file, sha256, id}` metadata from the draft's assets (including `app_zip: {file, sha256}` when resuming `dmg_pending`), or delete the incomplete draft release and re-run `workflow_dispatch` for the tag if no submission reached Apple.
+- **Rejected notarization (`*_rejected`):** Inspect `xcrun notarytool log <id> --key <p8> --key-id <id> --issuer <issuer>`, delete the rejected draft release, fix the issue on `main`, and cut a new patch version tag (never move a pushed tag).
 - **Tag pushed while another draft was pending:** Once the earlier draft publishes, trigger `workflow_dispatch` on the `Release` workflow with the waiting `tag` (`vX.Y.Z`).
 
