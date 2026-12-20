@@ -455,9 +455,8 @@ impl AppController {
         let Some(window) = button.window() else {
             return false;
         };
-        let rect_in_window = button.convertRect_toView(button.bounds(), None);
-        let rect_on_screen = window.convertRectToScreen(rect_in_window);
-        point_in_rect(NSEvent::mouseLocation(), rect_on_screen)
+        // Use the full status item window frame (includes the top screen-edge strip on notch Macs).
+        point_in_rect(NSEvent::mouseLocation(), window.frame())
     }
 
     fn apply_latest_state(&self) {
