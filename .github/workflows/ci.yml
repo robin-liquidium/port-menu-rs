@@ -1,4 +1,4 @@
-name: Checks
+name: CI
 
 on:
   push:
@@ -8,11 +8,18 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   checks:
     runs-on: macos-26
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: Verify Rust toolchain
         run: |
           rustc --version
@@ -21,5 +28,13 @@ jobs:
       - run: python3 -m unittest discover -s scripts/tests -p 'test_*.py'
       - run: python3 -m py_compile scripts/*.py
       - run: python3 scripts/release.py --check-metadata
+
+  package:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - run: ./scripts/build-app.sh
       - run: python3 scripts/release.py --verify-dmg
