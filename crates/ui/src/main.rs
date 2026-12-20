@@ -8,10 +8,11 @@ use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSControlStateValueOff, NSControlStateValueOn,
-    NSMenu, NSMenuItem, NSPopover, NSPopoverBehavior, NSPopoverDelegate, NSStatusBar, NSStatusItem,
-    NSVariableStatusItemLength, NSView, NSViewController,
+    NSEvent, NSEventMask, NSEventType, NSMenu, NSMenuItem, NSPopover, NSPopoverBehavior,
+    NSPopoverDelegate, NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSView,
+    NSViewController,
 };
-use objc2_core_foundation::CGPoint;
+use objc2_core_foundation::{CGPoint, CGRect};
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSRectEdge, NSString};
 use port_menu_core::ipc::{UiToWatcher, WatcherToUi};
 use port_menu_core::model::{APP_VERSION, ActivePort, RefreshInterval};
@@ -19,6 +20,7 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::io::{self, BufRead, Write};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 unsafe extern "C" {
     static _dispatch_main_q: c_void;
@@ -83,11 +85,71 @@ fn schedule_ui_refresh() {
     }
 }
 
+const TRANSIENT_CLOSE_BOUNCE_WINDOW: Duration = Duration::from_millis(250);
+const STATUS_BUTTON_HIT_MARGIN: f64 = 2.0;
+
+#[derive(Default, Debug, Clone, Copy)]
+struct PopoverToggleGuard {
+    last_close_at: Option<Instant>,
+    last_close_event_number: Option<isize>,
+    last_close_on_status_button: bool,
+}
+
+impl PopoverToggleGuard {
+    fn record_will_close(
+        &mut self,
+        now: Instant,
+        left_mouse_down_event_number: Option<isize>,
+        pointer_in_status_button: bool,
+        is_escape_dismiss: bool,
+    ) {
+        self.last_close_at = Some(now);
+        self.last_close_event_number = left_mouse_down_event_number;
+        self.last_close_on_status_button = pointer_in_status_button && !is_escape_dismiss;
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn should_suppress_reopen(
+        &mut self,
+        now: Instant,
+        current_left_mouse_down_event_number: Option<isize>,
+    ) -> bool {
+        let same_click_event = match (
+            self.last_close_event_number,
+            current_left_mouse_down_event_number,
+        ) {
+            (Some(closed), Some(current)) => closed == current,
+            _ => false,
+        };
+        let within_status_button_bounce = self.last_close_on_status_button
+            && self.last_close_at.is_some_and(|closed_at| {
+                now.saturating_duration_since(closed_at) < TRANSIENT_CLOSE_BOUNCE_WINDOW
+            });
+
+        if same_click_event || within_status_button_bounce {
+            self.clear();
+            return true;
+        }
+        false
+    }
+}
+
+fn point_in_rect_with_margin(point: CGPoint, rect: CGRect, margin: f64) -> bool {
+    point.x >= rect.origin.x - margin
+        && point.x <= rect.origin.x + rect.size.width + margin
+        && point.y >= rect.origin.y - margin
+        && point.y <= rect.origin.y + rect.size.height + margin
+}
+
 struct ControllerIvars {
     status_item: RefCell<Option<Retained<NSStatusItem>>>,
     popover: RefCell<Option<Retained<NSPopover>>>,
     rendered_entries: RefCell<Vec<ActivePort>>,
     rendered_error: RefCell<Option<String>>,
+    toggle_guard: RefCell<PopoverToggleGuard>,
 }
 
 define_class!(
@@ -100,10 +162,33 @@ define_class!(
     unsafe impl NSObjectProtocol for AppController {}
 
     unsafe impl NSPopoverDelegate for AppController {
+        #[unsafe(method(popoverWillClose:))]
+        fn popover_will_close(&self, _notification: &NSNotification) {
+            let current_event = NSApplication::sharedApplication(self.mtm()).currentEvent();
+            let left_mouse_down_event_number = current_event
+                .as_deref()
+                .filter(|ev| ev.r#type() == NSEventType::LeftMouseDown)
+                .map(|ev| ev.eventNumber());
+            let is_escape_dismiss = current_event
+                .as_deref()
+                .is_some_and(|ev| ev.r#type() == NSEventType::KeyDown && ev.keyCode() == 53);
+            let pointer_in_status_button = self.is_mouse_inside_status_button();
+
+            self.ivars().toggle_guard.borrow_mut().record_will_close(
+                Instant::now(),
+                left_mouse_down_event_number,
+                pointer_in_status_button,
+                is_escape_dismiss,
+            );
+        }
+
         #[unsafe(method(popoverDidClose:))]
         fn popover_did_close(&self, _notification: &NSNotification) {
             // Release popover view hierarchy immediately on close so idle memory stays minimal.
             if let Some(ref pop) = *self.ivars().popover.borrow() {
+                if pop.isShown() {
+                    return;
+                }
                 pop.setContentViewController(None);
             }
             self.ivars().rendered_entries.borrow_mut().clear();
@@ -122,9 +207,21 @@ define_class!(
 
             if popover.isShown() {
                 unsafe { popover.performClose(None) };
+                self.ivars().toggle_guard.borrow_mut().clear();
                 return;
             }
 
+            let current_event_number = self.current_left_mouse_down_event_number();
+            if self
+                .ivars()
+                .toggle_guard
+                .borrow_mut()
+                .should_suppress_reopen(Instant::now(), current_event_number)
+            {
+                return;
+            }
+
+            self.ivars().toggle_guard.borrow_mut().clear();
             self.rebuild_popover_contents(&popover);
 
             if let Some(ref item) = *self.ivars().status_item.borrow()
@@ -311,6 +408,7 @@ impl AppController {
             popover: RefCell::new(None),
             rendered_entries: RefCell::new(Vec::new()),
             rendered_error: RefCell::new(None),
+            toggle_guard: RefCell::new(PopoverToggleGuard::default()),
         });
         let controller: Retained<Self> = unsafe { msg_send![super(this), init] };
 
@@ -321,6 +419,7 @@ impl AppController {
                 button.setTarget(Some(&*controller));
                 button.setAction(Some(sel!(togglePopover:)));
             }
+            button.sendActionOn(NSEventMask::LeftMouseDown);
         }
         *controller.ivars().status_item.borrow_mut() = Some(status_item);
 
@@ -333,6 +432,32 @@ impl AppController {
         *controller.ivars().popover.borrow_mut() = Some(popover);
 
         controller
+    }
+
+    fn current_left_mouse_down_event_number(&self) -> Option<isize> {
+        NSApplication::sharedApplication(self.mtm())
+            .currentEvent()
+            .filter(|ev| ev.r#type() == NSEventType::LeftMouseDown)
+            .map(|ev| ev.eventNumber())
+    }
+
+    fn is_mouse_inside_status_button(&self) -> bool {
+        let Some(ref item) = *self.ivars().status_item.borrow() else {
+            return false;
+        };
+        let Some(button) = item.button(self.mtm()) else {
+            return false;
+        };
+        let Some(window) = button.window() else {
+            return false;
+        };
+        let rect_in_window = button.convertRect_toView(button.bounds(), None);
+        let rect_on_screen = window.convertRectToScreen(rect_in_window);
+        point_in_rect_with_margin(
+            NSEvent::mouseLocation(),
+            rect_on_screen,
+            STATUS_BUTTON_HIT_MARGIN,
+        )
     }
 
     fn apply_latest_state(&self) {
@@ -470,4 +595,77 @@ fn main() {
     app.run();
 
     *CONTROLLER_PTR.lock().unwrap() = 0;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2_core_foundation::CGSize;
+
+    #[test]
+    fn suppresses_reopen_for_same_left_mouse_down_event() {
+        let mut guard = PopoverToggleGuard::default();
+        let t0 = Instant::now();
+        guard.record_will_close(t0, Some(42), true, false);
+
+        assert!(guard.should_suppress_reopen(t0 + Duration::from_millis(1), Some(42)));
+        // Consumed once; a subsequent click immediately reopens.
+        assert!(!guard.should_suppress_reopen(t0 + Duration::from_millis(2), Some(43)));
+    }
+
+    #[test]
+    fn suppresses_reopen_when_transient_close_lacked_event_number_on_status_button() {
+        let mut guard = PopoverToggleGuard::default();
+        let t0 = Instant::now();
+        guard.record_will_close(t0, None, true, false);
+
+        assert!(guard.should_suppress_reopen(t0 + Duration::from_millis(20), Some(99)));
+        assert!(!guard.should_suppress_reopen(t0 + Duration::from_millis(40), Some(100)));
+    }
+
+    #[test]
+    fn allows_reopen_after_bounce_window_expires() {
+        let mut guard = PopoverToggleGuard::default();
+        let t0 = Instant::now();
+        guard.record_will_close(t0, None, true, false);
+
+        assert!(!guard.should_suppress_reopen(
+            t0 + TRANSIENT_CLOSE_BOUNCE_WINDOW + Duration::from_millis(1),
+            Some(99),
+        ));
+    }
+
+    #[test]
+    fn does_not_suppress_reopen_after_outside_click_or_escape() {
+        let mut guard = PopoverToggleGuard::default();
+        let t0 = Instant::now();
+
+        // Outside click: pointer not on status button, different click event.
+        guard.record_will_close(t0, Some(10), false, false);
+        assert!(!guard.should_suppress_reopen(t0 + Duration::from_millis(50), Some(11)));
+
+        // Escape dismiss while pointer happens to rest over the status button.
+        guard.record_will_close(t0, None, true, true);
+        assert!(!guard.should_suppress_reopen(t0 + Duration::from_millis(50), Some(12)));
+    }
+
+    #[test]
+    fn point_in_rect_respects_margin() {
+        let rect = CGRect::new(CGPoint::new(100.0, 900.0), CGSize::new(36.0, 22.0));
+        assert!(point_in_rect_with_margin(
+            CGPoint::new(118.0, 911.0),
+            rect,
+            STATUS_BUTTON_HIT_MARGIN
+        ));
+        assert!(point_in_rect_with_margin(
+            CGPoint::new(98.0, 900.0),
+            rect,
+            STATUS_BUTTON_HIT_MARGIN
+        ));
+        assert!(!point_in_rect_with_margin(
+            CGPoint::new(97.9, 900.0),
+            rect,
+            STATUS_BUTTON_HIT_MARGIN
+        ));
+    }
 }
