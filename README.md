@@ -42,7 +42,11 @@ Works out of the box with zero configuration. Optional settings live at `~/.conf
 }
 ```
 
-## Build & Install
+## Download & Install
+
+Prebuilt signed macOS (`arm64`, macOS 14+) `.dmg` and `.zip` builds are published on [GitHub Releases](https://github.com/robin-liquidium/port-menu-rs/releases/latest). See [RELEASING.md](RELEASING.md) for the automated signing and Apple notarization release workflow.
+
+### Build from source
 
 ```bash
 # Run unit tests

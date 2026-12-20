@@ -1,0 +1,35 @@
+# Releasing Port Menu
+
+Public releases are built on Apple Silicon (`arm64`, macOS 14+), signed inside-out with Developer ID, notarized by Apple, stapled, and distributed on GitHub Releases as both a DMG and a ZIP alongside `notarization.json` and `SHA256SUMS`.
+
+## Credentials
+
+GitHub Actions requires five repository secrets:
+
+- `MACOS_CERTIFICATE_P12_BASE64`
+- `MACOS_CERTIFICATE_PASSWORD`
+- `APP_STORE_CONNECT_KEY_P8_BASE64`
+- `APP_STORE_CONNECT_KEY_ID`
+- `APP_STORE_CONNECT_ISSUER_ID`
+
+The release workflow loads them into an ephemeral keychain inside `$RUNNER_TEMP` and deletes the temporary keychain and key files in an `if: always()` cleanup step. Never commit credentials.
+
+## Release procedure
+
+1. Update `[workspace.package].version` in `Cargo.toml`, update `Cargo.lock` (e.g. `cargo test --workspace`), and bump `CFBundleShortVersionString` (matching `Cargo.toml`) and integer `CFBundleVersion` (strictly increasing) in `assets/Info.plist`.
+2. Verify locally:
+   ```bash
+   cargo test --workspace
+   python3 -m unittest discover -s scripts/tests -p 'test_*.py'
+   python3 scripts/release.py --check-metadata
+   ./scripts/build-app.sh
+   python3 scripts/release.py --verify-dmg
+   ```
+3. Merge to `main` and wait for the `Checks` workflow to pass on that commit.
+4. Create and push an immutable annotated tag matching `vMAJOR.MINOR.PATCH`:
+   ```bash
+   git tag -a vX.Y.Z -m "Port Menu vX.Y.Z"
+   git push origin vX.Y.Z
+   ```
+5. The `Release` workflow creates a draft release, submits the signed app archive and then the signed APFS DMG to Apple notarization, and persists submission IDs + SHA-256 digests in `release-state.json`. Scheduled runs resume any pending draft automatically without rebuilding or resubmitting pending artifacts.
+6. Once Apple accepts both submissions, the workflow staples and validates the app and DMG (`codesign`, `stapler`, `hdiutil verify`, `spctl`), uploads `Port-Menu-X.Y.Z-arm64.dmg`, `Port-Menu-arm64.dmg`, `Port-Menu-X.Y.Z-arm64.zip`, `Port-Menu-arm64.zip`, `notarization.json`, and `SHA256SUMS`, removes temporary submission archives, and publishes the release.
