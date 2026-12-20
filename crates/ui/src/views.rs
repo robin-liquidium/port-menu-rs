@@ -7,7 +7,8 @@ use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_cl
 use objc2_app_kit::{
     NSBezierPath, NSButton, NSColor, NSEvent, NSFontWeightMedium, NSImageView,
     NSLineBreakMode, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSScrollView,
-    NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWorkspace,
+    NSTextAlignment, NSTextField, NSTextFieldBezelStyle, NSTextFieldDelegate, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSWorkspace,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSObject, NSString, NSURL};
@@ -305,12 +306,21 @@ impl PillButton {
 // PortRowView — interactive port row with hover action pills + context menu
 // ---------------------------------------------------------------------------
 
+type KillCallback = Box<dyn Fn(i32, u16)>;
+type OpenCallback = Box<dyn Fn(String)>;
+type HideCallback = Box<dyn Fn(ActivePort)>;
+
+const TITLE_WIDTH_IDLE: f64 = 296.0;
+const TITLE_WIDTH_HOVER: f64 = 156.0;
+
 pub struct PortRowIvars {
     entry: ActivePort,
+    title_label: RefCell<Option<Retained<NSTextField>>>,
     actions_container: RefCell<Option<Retained<NSView>>>,
     hover_area: RefCell<Option<Retained<NSTrackingArea>>>,
-    on_kill: RefCell<Option<Box<dyn Fn(i32, u16)>>>,
-    on_open: RefCell<Option<Box<dyn Fn(String)>>>,
+    on_kill: RefCell<Option<KillCallback>>,
+    on_open: RefCell<Option<OpenCallback>>,
+    on_hide: RefCell<Option<HideCallback>>,
 }
 
 define_class!(
@@ -328,6 +338,11 @@ define_class!(
 
         #[unsafe(method(mouseEntered:))]
         fn mouse_entered(&self, _event: &NSEvent) {
+            if let Some(ref lbl) = *self.ivars().title_label.borrow() {
+                let mut f = lbl.frame();
+                f.size.width = TITLE_WIDTH_HOVER;
+                lbl.setFrame(f);
+            }
             if let Some(ref actions) = *self.ivars().actions_container.borrow() {
                 actions.setHidden(false);
             }
@@ -337,6 +352,11 @@ define_class!(
         fn mouse_exited(&self, _event: &NSEvent) {
             if let Some(ref actions) = *self.ivars().actions_container.borrow() {
                 actions.setHidden(true);
+            }
+            if let Some(ref lbl) = *self.ivars().title_label.borrow() {
+                let mut f = lbl.frame();
+                f.size.width = TITLE_WIDTH_IDLE;
+                lbl.setFrame(f);
             }
         }
 
@@ -405,6 +425,17 @@ define_class!(
 
             menu.addItem(&NSMenuItem::separatorItem(mtm));
 
+            let hide_item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    mtm.alloc(),
+                    &NSString::from_str("Hide…"),
+                    Some(sel!(actionHide:)),
+                    &NSString::from_str(""),
+                )
+            };
+            unsafe { hide_item.setTarget(Some(self)) };
+            menu.addItem(&hide_item);
+
             let kill_item = unsafe {
                 NSMenuItem::initWithTitle_action_keyEquivalent(
                     mtm.alloc(),
@@ -417,6 +448,14 @@ define_class!(
             menu.addItem(&kill_item);
 
             Retained::autorelease_return(menu)
+        }
+
+        #[unsafe(method(actionHide:))]
+        fn action_hide(&self, _sender: Option<&AnyObject>) {
+            let entry = self.ivars().entry.clone();
+            if let Some(ref cb) = *self.ivars().on_hide.borrow() {
+                cb(entry);
+            }
         }
 
         #[unsafe(method(actionKill:))]
@@ -448,22 +487,26 @@ define_class!(
 );
 
 impl PortRowView {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         mtm: MainThreadMarker,
         entry: ActivePort,
         y: f64,
         show_top_divider: bool,
         now_secs: i64,
-        on_kill: Box<dyn Fn(i32, u16)>,
-        on_open: Box<dyn Fn(String)>,
+        on_kill: KillCallback,
+        on_open: OpenCallback,
+        on_hide: HideCallback,
     ) -> Retained<Self> {
         let frame = CGRect::new(CGPoint::new(0.0, y), CGSize::new(POPOVER_WIDTH, ROW_HEIGHT));
         let this = mtm.alloc::<Self>().set_ivars(PortRowIvars {
             entry: entry.clone(),
+            title_label: RefCell::new(None),
             actions_container: RefCell::new(None),
             hover_area: RefCell::new(None),
             on_kill: RefCell::new(Some(on_kill)),
             on_open: RefCell::new(Some(on_open)),
+            on_hide: RefCell::new(Some(on_hide)),
         });
         let row: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
 
@@ -490,22 +533,34 @@ impl PortRowView {
         let title = make_label(
             mtm,
             &entry.project_name,
-            CGRect::new(CGPoint::new(28.0, 7.0), CGSize::new(205.0, 18.0)),
+            CGRect::new(CGPoint::new(28.0, 7.0), CGSize::new(TITLE_WIDTH_IDLE, 18.0)),
             &font_row_title(),
             &NSColor::labelColor(),
             NSLineBreakMode::ByTruncatingTail,
         );
         row.addSubview(&title);
+        *row.ivars().title_label.borrow_mut() = Some(title);
 
-        // Hover action buttons container ("Kill" + "Open")
+        // Hover action buttons container ("Hide" + "Kill" + "Open")
         let actions = FlippedView::new(
             mtm,
-            CGRect::new(CGPoint::new(POPOVER_WIDTH - 108.0, 6.0), CGSize::new(92.0, 22.0)),
+            CGRect::new(CGPoint::new(POPOVER_WIDTH - 150.0, 6.0), CGSize::new(134.0, 22.0)),
         );
+        let hide_btn = PillButton::new_text(
+            mtm,
+            "Hide",
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(42.0, 20.0)),
+            false,
+            false,
+        );
+        unsafe {
+            hide_btn.setTarget(Some(&*row));
+            hide_btn.setAction(Some(sel!(actionHide:)));
+        }
         let kill_btn = PillButton::new_text(
             mtm,
             "Kill",
-            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(40.0, 20.0)),
+            CGRect::new(CGPoint::new(46.0, 0.0), CGSize::new(38.0, 20.0)),
             true,
             false,
         );
@@ -516,7 +571,7 @@ impl PortRowView {
         let open_btn = PillButton::new_text(
             mtm,
             "Open",
-            CGRect::new(CGPoint::new(44.0, 0.0), CGSize::new(48.0, 20.0)),
+            CGRect::new(CGPoint::new(88.0, 0.0), CGSize::new(46.0, 20.0)),
             false,
             true,
         );
@@ -524,6 +579,7 @@ impl PortRowView {
             open_btn.setTarget(Some(&*row));
             open_btn.setAction(Some(sel!(actionOpen:)));
         }
+        actions.addSubview(&hide_btn);
         actions.addSubview(&kill_btn);
         actions.addSubview(&open_btn);
         actions.setHidden(true);
@@ -626,8 +682,9 @@ pub fn build_popover_content(
     target: &NSObject,
     entries: &[ActivePort],
     last_error: Option<&str>,
-    on_kill_factory: impl Fn() -> Box<dyn Fn(i32, u16)>,
-    on_open_factory: impl Fn() -> Box<dyn Fn(String)>,
+    on_kill_factory: impl Fn() -> KillCallback,
+    on_open_factory: impl Fn() -> OpenCallback,
+    on_hide_factory: impl Fn() -> HideCallback,
 ) -> PopoverContent {
     let body_content_h = if last_error.is_some() && entries.is_empty() {
         118.0
@@ -770,6 +827,7 @@ pub fn build_popover_content(
                 now_secs,
                 on_kill_factory(),
                 on_open_factory(),
+                on_hide_factory(),
             );
             list_doc.addSubview(&row);
         }
@@ -796,5 +854,134 @@ pub fn build_popover_content(
     PopoverContent {
         view: root.into_super(),
         size: CGSize::new(POPOVER_WIDTH, total_h),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inline Hide Prompt — choose custom hours or hide forever
+// ---------------------------------------------------------------------------
+
+pub struct HidePromptContent {
+    pub view: Retained<NSView>,
+    pub size: CGSize,
+    pub hours_field: Retained<NSTextField>,
+    pub error_label: Retained<NSTextField>,
+}
+
+pub fn build_hide_prompt_content(
+    mtm: MainThreadMarker,
+    target: &NSObject,
+    field_delegate: &objc2::runtime::ProtocolObject<dyn NSTextFieldDelegate>,
+    entry: &ActivePort,
+) -> HidePromptContent {
+    let total_h = 104.0;
+    let root = FlippedView::new(
+        mtm,
+        CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(POPOVER_WIDTH, total_h)),
+    );
+
+    // Header
+    let title = make_label(
+        mtm,
+        &format!("Hide {}", entry.project_name),
+        CGRect::new(CGPoint::new(16.0, 11.0), CGSize::new(244.0, 18.0)),
+        &font_headline(),
+        &NSColor::labelColor(),
+        NSLineBreakMode::ByTruncatingTail,
+    );
+    root.addSubview(&title);
+
+    let cancel_btn = PillButton::new_text(
+        mtm,
+        "Cancel",
+        CGRect::new(CGPoint::new(POPOVER_WIDTH - 68.0, 9.0), CGSize::new(52.0, 22.0)),
+        false,
+        false,
+    );
+    unsafe {
+        cancel_btn.setTarget(Some(target));
+        cancel_btn.setAction(Some(sel!(actionCancelHide:)));
+    }
+    root.addSubview(&cancel_btn);
+
+    let header_div = DividerView::new(
+        mtm,
+        CGRect::new(CGPoint::new(0.0, HEADER_HEIGHT), CGSize::new(POPOVER_WIDTH, 1.0)),
+    );
+    root.addSubview(&header_div);
+
+    // Single clean row: [ 2 ] hours [Hide]          [Hide Forever]
+    // Use NSTextFieldDelegate (insertNewline:) instead of target/action so losing focus or
+    // clicking Cancel/Hide Forever never auto-submits the default hours value.
+    let row_y = HEADER_HEIGHT + 1.0 + 18.0;
+    let hours_field = NSTextField::textFieldWithString(&NSString::from_str("2"), mtm);
+    hours_field.setFrame(CGRect::new(CGPoint::new(16.0, row_y), CGSize::new(48.0, 24.0)));
+    hours_field.setEditable(true);
+    hours_field.setBezeled(true);
+    hours_field.setBezelStyle(NSTextFieldBezelStyle::RoundedBezel);
+    hours_field.setAlignment(NSTextAlignment::Center);
+    hours_field.setFont(Some(&font_caption_medium()));
+    hours_field.setPlaceholderString(Some(&NSString::from_str("2")));
+    unsafe { hours_field.setDelegate(Some(field_delegate)) };
+    root.addSubview(&hours_field);
+
+    let unit_lbl = make_label(
+        mtm,
+        "hours",
+        CGRect::new(CGPoint::new(70.0, row_y + 5.0), CGSize::new(38.0, 15.0)),
+        &font_caption(),
+        &NSColor::secondaryLabelColor(),
+        NSLineBreakMode::ByClipping,
+    );
+    root.addSubview(&unit_lbl);
+
+    let custom_btn = PillButton::new_text(
+        mtm,
+        "Hide",
+        CGRect::new(CGPoint::new(112.0, row_y), CGSize::new(48.0, 24.0)),
+        false,
+        true,
+    );
+    unsafe {
+        custom_btn.setTarget(Some(target));
+        custom_btn.setAction(Some(sel!(actionHideCustomHours:)));
+    }
+    root.addSubview(&custom_btn);
+
+    let forever_btn = PillButton::new_text(
+        mtm,
+        "Hide Forever",
+        CGRect::new(
+            CGPoint::new(POPOVER_WIDTH - 110.0, row_y),
+            CGSize::new(94.0, 24.0),
+        ),
+        false,
+        true,
+    );
+    unsafe {
+        forever_btn.setTarget(Some(target));
+        forever_btn.setAction(Some(sel!(actionHideForever:)));
+    }
+    root.addSubview(&forever_btn);
+
+    let error_label = make_label(
+        mtm,
+        "Enter hours > 0",
+        CGRect::new(
+            CGPoint::new(16.0, row_y + 27.0),
+            CGSize::new(POPOVER_WIDTH - 32.0, 14.0),
+        ),
+        &font_caption(),
+        &NSColor::systemRedColor(),
+        NSLineBreakMode::ByClipping,
+    );
+    error_label.setHidden(true);
+    root.addSubview(&error_label);
+
+    HidePromptContent {
+        view: root.into_super(),
+        size: CGSize::new(POPOVER_WIDTH, total_h),
+        hours_field,
+        error_label,
     }
 }

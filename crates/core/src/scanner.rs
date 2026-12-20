@@ -430,7 +430,16 @@ impl PortTracker {
 
     /// Apply a raw scan result, returning `true` if visible state changed.
     pub fn apply_scan(&mut self, result: Result<(Vec<ActivePort>, ScanDiagnostics), String>) -> bool {
+        self.apply_scan_at(result, unix_now_secs())
+    }
+
+    pub fn apply_scan_at(
+        &mut self,
+        result: Result<(Vec<ActivePort>, ScanDiagnostics), String>,
+        now_secs: i64,
+    ) -> bool {
         self.prune_recently_killed();
+        let pruned_hides = self.config.prune_expired_hides(now_secs);
         match result {
             Ok((ports, diag)) => {
                 let prev_err = self.last_error.take();
@@ -439,19 +448,54 @@ impl PortTracker {
                     .into_iter()
                     .filter(|p| {
                         !p.is_hidden_service(&self.config.hidden_owner_ids)
+                            && !self.config.is_owner_hidden(&p.hide_key(), now_secs)
                             && !self.recently_killed.contains_key(&p.port)
                     })
                     .collect();
-                let changed = filtered != self.entries || prev_err.is_some();
+                let changed = filtered != self.entries || prev_err.is_some() || pruned_hides;
                 self.entries = filtered;
                 changed
             }
             Err(err) => {
-                let changed = self.last_error.as_deref() != Some(err.as_str());
+                let changed = self.last_error.as_deref() != Some(err.as_str()) || pruned_hides;
                 self.last_error = Some(err);
                 changed
             }
         }
+    }
+
+    pub fn hide_owner(
+        &mut self,
+        owner_id: &str,
+        label: &str,
+        duration_secs: Option<u64>,
+    ) -> bool {
+        let now_secs = unix_now_secs();
+        let until = duration_secs.map(|d| now_secs.saturating_add(d.min(i64::MAX as u64) as i64));
+        if self
+            .config
+            .persist_hide_owner(owner_id, label, until, now_secs)
+            .is_err()
+        {
+            UserConfig::apply_hide_owner(&mut self.config, owner_id, label, until, now_secs);
+        }
+        self.entries.retain(|e| e.hide_key() != owner_id);
+        true
+    }
+
+    pub fn unhide_owner(&mut self, owner_id: &str) -> bool {
+        let now_secs = unix_now_secs();
+        if self.config.persist_unhide_owner(owner_id, now_secs).is_err() {
+            UserConfig::apply_unhide_owner(&mut self.config, owner_id, now_secs);
+        }
+        true
+    }
+
+    pub fn unhide_all(&mut self) -> bool {
+        if self.config.persist_unhide_all().is_err() {
+            UserConfig::apply_unhide_all(&mut self.config);
+        }
+        true
     }
 
     pub fn kill_port(&mut self, pid: i32, port: u16) -> bool {
@@ -582,5 +626,36 @@ mod tests {
         assert!(tracker.entries.is_empty());
         tracker.apply_scan(Ok((vec![mk_port(3000, 999_999, "web", None)], diag)));
         assert!(tracker.entries.is_empty());
+    }
+
+    #[test]
+    fn timed_hide_filters_until_expiry_then_reappears() {
+        let now = 1_700_000_000;
+        let mut cfg = UserConfig::default();
+        cfg.hidden_until.push(crate::config::TimedHiddenOwner {
+            owner_id: "launchd:com.robin.syncthing-rs".into(),
+            label: Some("syncthing-rs".into()),
+            until_unix_secs: now + 3600,
+        });
+        let mut tracker = PortTracker::new(cfg);
+        let ports = vec![
+            mk_port(22000, 10, "syncthing-rs", Some("launchd:com.robin.syncthing-rs")),
+            mk_port(3000, 11, "web", Some("project:/tmp/web")),
+        ];
+        let diag = ScanDiagnostics {
+            duration_ms: 0.2,
+            ports_found: 2,
+            data_source: "fake".into(),
+            timestamp_secs: now,
+        };
+
+        tracker.apply_scan_at(Ok((ports.clone(), diag.clone())), now + 1800);
+        assert_eq!(tracker.entries.len(), 1);
+        assert_eq!(tracker.entries[0].port, 3000);
+
+        // Once expired, syncthing-rs reappears and expired timed entry is pruned.
+        tracker.apply_scan_at(Ok((ports, diag)), now + 3600);
+        assert_eq!(tracker.entries.len(), 2);
+        assert!(tracker.config.hidden_until.is_empty());
     }
 }

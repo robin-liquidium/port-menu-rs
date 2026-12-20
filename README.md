@@ -28,7 +28,7 @@ This Rust rewrite replaces all steady-state polling with direct macOS kernel sys
 - **On-demand native AppKit UI**: Menu bar item (`● 2`) and lazy `NSPopover` are only loaded while dev servers are running; when idle, `port-menu-ui` exits and memory drops back to ~2.5 MB.
 - **Smart process attribution**: Identifies app bundles (including `/Library/Application Support/<bundle-id>` runtimes), `launchd` & Homebrew services (including child processes), `package.json`, Git repos & branches, Python `-m` modules, scripts, and Docker.
 - **Hidden background services**: Hides `app:com.raycast.macos`, `homebrew:omlx`, and `launchd:com.opencodex.proxy` by stable owner ID (not process title).
-- **Actions**: Hover `Kill` / `Open` buttons, `Kill all`, right-click `Copy URL` / `Copy Port` / `Open in Browser` / `Kill Server`, configurable refresh interval (`2s` / `5s` / `10s` / `30s`), `Launch at Login`, and `Copy Diagnostics`.
+- **Actions**: Hover `Hide` (custom hours or forever, persisted in `config.json`, unhide from `… → Hidden (N)`; if every active server is hidden, start any dev server to access Settings or edit `config.json` and restart `port-menu`) / `Kill` / `Open` buttons, `Kill all`, right-click `Copy URL` / `Copy Port` / `Open in Browser` / `Hide…` / `Kill Server`, configurable refresh interval (`2s` / `5s` / `10s` / `30s`), `Launch at Login`, and `Copy Diagnostics`.
 - **Optional CLI**: Run `port-menu --once`, `port-menu --once --json`, or `port-menu --bench`.
 
 ## Optional configuration

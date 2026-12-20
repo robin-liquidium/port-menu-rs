@@ -2,20 +2,25 @@ mod theme;
 mod views;
 
 use crate::theme::status_bar_attributed_title;
-use crate::views::{build_popover_content, copy_to_pasteboard, open_url_in_browser};
+use crate::views::{
+    build_hide_prompt_content, build_popover_content, copy_to_pasteboard, open_url_in_browser,
+};
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyObject, Bool, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSControlStateValueOff, NSControlStateValueOn,
-    NSEvent, NSEventMask, NSEventType, NSMenu, NSMenuItem, NSPopover, NSPopoverBehavior,
-    NSPopoverDelegate, NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSView,
+    NSApplication, NSApplicationActivationPolicy, NSControl, NSControlStateValueOff,
+    NSControlStateValueOn, NSControlTextEditingDelegate, NSEvent, NSEventMask, NSEventType, NSMenu,
+    NSMenuItem, NSPopover, NSPopoverBehavior, NSPopoverDelegate, NSStatusBar, NSStatusItem,
+    NSTextField, NSTextFieldDelegate, NSTextView, NSVariableStatusItemLength, NSView,
     NSViewController,
 };
 use objc2_core_foundation::{CGPoint, CGRect};
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSRectEdge, NSString};
-use port_menu_core::ipc::{UiToWatcher, WatcherToUi};
-use port_menu_core::model::{APP_VERSION, ActivePort, RefreshInterval};
+use port_menu_core::ipc::{HiddenItemInfo, UiToWatcher, WatcherToUi};
+use port_menu_core::model::{
+    APP_VERSION, ActivePort, RefreshInterval, format_remaining, parse_hide_hours, unix_now_secs,
+};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::io::{self, BufRead, Write};
@@ -39,12 +44,14 @@ struct SharedState {
     refresh_interval_secs: u64,
     launch_at_login: bool,
     diagnostics_text: String,
+    hidden_items: Vec<HiddenItemInfo>,
     shutdown: bool,
 }
 
 static STATE: OnceLock<Mutex<SharedState>> = OnceLock::new();
 static STDOUT_LOCK: OnceLock<Mutex<io::Stdout>> = OnceLock::new();
 static CONTROLLER_PTR: Mutex<usize> = Mutex::new(0);
+static PENDING_HIDE_OPEN: Mutex<Option<ActivePort>> = Mutex::new(None);
 
 fn shared_state() -> &'static Mutex<SharedState> {
     STATE.get_or_init(|| {
@@ -73,6 +80,28 @@ extern "C" fn main_thread_apply_state(_ctx: *mut c_void) {
     }
     let controller = unsafe { &*(ptr as *const AppController) };
     controller.apply_latest_state();
+}
+
+extern "C" fn main_thread_open_hide_prompt(_ctx: *mut c_void) {
+    let entry = PENDING_HIDE_OPEN.lock().unwrap().take();
+    let Some(entry) = entry else { return };
+    let ptr = *CONTROLLER_PTR.lock().unwrap();
+    if ptr == 0 {
+        return;
+    }
+    let controller = unsafe { &*(ptr as *const AppController) };
+    controller.show_hide_prompt(entry);
+}
+
+fn schedule_open_hide_prompt(entry: ActivePort) {
+    *PENDING_HIDE_OPEN.lock().unwrap() = Some(entry);
+    unsafe {
+        dispatch_async_f(
+            &_dispatch_main_q as *const c_void,
+            std::ptr::null_mut(),
+            main_thread_open_hide_prompt,
+        );
+    }
 }
 
 fn schedule_ui_refresh() {
@@ -154,6 +183,9 @@ struct ControllerIvars {
     rendered_entries: RefCell<Vec<ActivePort>>,
     rendered_error: RefCell<Option<String>>,
     toggle_guard: RefCell<PopoverToggleGuard>,
+    pending_hide: RefCell<Option<ActivePort>>,
+    hide_hours_field: RefCell<Option<Retained<NSTextField>>>,
+    hide_error_label: RefCell<Option<Retained<NSTextField>>>,
 }
 
 define_class!(
@@ -164,6 +196,28 @@ define_class!(
     struct AppController;
 
     unsafe impl NSObjectProtocol for AppController {}
+
+    unsafe impl NSControlTextEditingDelegate for AppController {
+        #[unsafe(method(control:textView:doCommandBySelector:))]
+        fn control_text_view_do_command_by_selector(
+            &self,
+            _control: &NSControl,
+            _text_view: &NSTextView,
+            command_selector: Sel,
+        ) -> Bool {
+            if command_selector == sel!(insertNewline:) {
+                self.submit_custom_hide_hours();
+                return Bool::YES;
+            }
+            if command_selector == sel!(cancelOperation:) {
+                self.cancel_hide_prompt();
+                return Bool::YES;
+            }
+            Bool::NO
+        }
+    }
+
+    unsafe impl NSTextFieldDelegate for AppController {}
 
     unsafe impl NSPopoverDelegate for AppController {
         #[unsafe(method(popoverWillClose:))]
@@ -197,6 +251,7 @@ define_class!(
             }
             self.ivars().rendered_entries.borrow_mut().clear();
             *self.ivars().rendered_error.borrow_mut() = None;
+            self.clear_hide_prompt_state();
             unsafe {
                 malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
             }
@@ -226,6 +281,7 @@ define_class!(
             }
 
             self.ivars().toggle_guard.borrow_mut().clear();
+            self.clear_hide_prompt_state();
             self.rebuild_popover_contents(&popover);
 
             if let Some(ref item) = *self.ivars().status_item.borrow()
@@ -288,6 +344,43 @@ define_class!(
             if !text.is_empty() {
                 copy_to_pasteboard(&text);
             }
+        }
+
+        #[unsafe(method(actionCancelHide:))]
+        fn action_cancel_hide(&self, _sender: Option<&AnyObject>) {
+            self.cancel_hide_prompt();
+        }
+
+        #[unsafe(method(actionHideCustomHours:))]
+        fn action_hide_custom_hours(&self, _sender: Option<&AnyObject>) {
+            self.submit_custom_hide_hours();
+        }
+
+        #[unsafe(method(actionHideForever:))]
+        fn action_hide_forever(&self, _sender: Option<&AnyObject>) {
+            self.commit_hide(None);
+        }
+
+        #[unsafe(method(actionUnhide:))]
+        fn action_unhide(&self, sender: Option<&AnyObject>) {
+            let Some(obj) = sender else { return };
+            let Some(item) = obj.downcast_ref::<NSMenuItem>() else {
+                return;
+            };
+            let Some(rep) = item.representedObject() else {
+                return;
+            };
+            let Some(owner) = rep.downcast_ref::<NSString>() else {
+                return;
+            };
+            send_to_watcher(&UiToWatcher::Unhide {
+                owner_id: owner.to_string(),
+            });
+        }
+
+        #[unsafe(method(actionUnhideAll:))]
+        fn action_unhide_all(&self, _sender: Option<&AnyObject>) {
+            send_to_watcher(&UiToWatcher::UnhideAll);
         }
 
         #[unsafe(method(actionSettings:))]
@@ -367,6 +460,65 @@ define_class!(
             unsafe { refresh.setTarget(Some(self)) };
             menu.addItem(&refresh);
 
+            if !state.hidden_items.is_empty() {
+                let now_secs = unix_now_secs();
+                let hidden_parent = unsafe {
+                    NSMenuItem::initWithTitle_action_keyEquivalent(
+                        mtm.alloc(),
+                        &NSString::from_str(&format!("Hidden ({})", state.hidden_items.len())),
+                        None,
+                        &NSString::from_str(""),
+                    )
+                };
+                let hidden_menu = NSMenu::new(mtm);
+                hidden_menu.setAutoenablesItems(false);
+                for h in &state.hidden_items {
+                    let duplicate_label = state
+                        .hidden_items
+                        .iter()
+                        .filter(|other| other.label.eq_ignore_ascii_case(&h.label))
+                        .count()
+                        > 1;
+                    let suffix = match h.until_unix_secs {
+                        None => "Forever".to_string(),
+                        Some(until) => format_remaining(until, now_secs),
+                    };
+                    let title = if duplicate_label {
+                        format!("Unhide {} [{}] ({suffix})", h.label, h.owner_id)
+                    } else {
+                        format!("Unhide {} ({suffix})", h.label)
+                    };
+                    let item = unsafe {
+                        NSMenuItem::initWithTitle_action_keyEquivalent(
+                            mtm.alloc(),
+                            &NSString::from_str(&title),
+                            Some(sel!(actionUnhide:)),
+                            &NSString::from_str(""),
+                        )
+                    };
+                    let owner_ns = NSString::from_str(&h.owner_id);
+                    unsafe {
+                        item.setTarget(Some(self));
+                        item.setRepresentedObject(Some(&*owner_ns));
+                    }
+                    hidden_menu.addItem(&item);
+                }
+                hidden_menu.addItem(&NSMenuItem::separatorItem(mtm));
+                let unhide_all = unsafe {
+                    NSMenuItem::initWithTitle_action_keyEquivalent(
+                        mtm.alloc(),
+                        &NSString::from_str("Unhide All"),
+                        Some(sel!(actionUnhideAll:)),
+                        &NSString::from_str(""),
+                    )
+                };
+                unsafe { unhide_all.setTarget(Some(self)) };
+                hidden_menu.addItem(&unhide_all);
+
+                hidden_parent.setSubmenu(Some(&hidden_menu));
+                menu.addItem(&hidden_parent);
+            }
+
             menu.addItem(&NSMenuItem::separatorItem(mtm));
 
             let diag = unsafe {
@@ -413,6 +565,9 @@ impl AppController {
             rendered_entries: RefCell::new(Vec::new()),
             rendered_error: RefCell::new(None),
             toggle_guard: RefCell::new(PopoverToggleGuard::default()),
+            pending_hide: RefCell::new(None),
+            hide_hours_field: RefCell::new(None),
+            hide_error_label: RefCell::new(None),
         });
         let controller: Retained<Self> = unsafe { msg_send![super(this), init] };
 
@@ -478,6 +633,7 @@ impl AppController {
         let pop_opt = self.ivars().popover.borrow().clone();
         if let Some(popover) = pop_opt
             && popover.isShown()
+            && self.ivars().pending_hide.borrow().is_none()
         {
             let entries_changed = *self.ivars().rendered_entries.borrow() != state.entries;
             let error_changed = *self.ivars().rendered_error.borrow() != state.last_error;
@@ -485,6 +641,103 @@ impl AppController {
                 self.rebuild_popover_contents(&popover);
             }
         }
+    }
+
+    fn clear_hide_prompt_state(&self) {
+        *PENDING_HIDE_OPEN.lock().unwrap() = None;
+        *self.ivars().pending_hide.borrow_mut() = None;
+        if let Some(field) = self.ivars().hide_hours_field.borrow_mut().take() {
+            unsafe { field.setDelegate(None) };
+        }
+        *self.ivars().hide_error_label.borrow_mut() = None;
+    }
+
+    fn cancel_hide_prompt(&self) {
+        self.clear_hide_prompt_state();
+        if let Some(popover) = self.ivars().popover.borrow().clone()
+            && popover.isShown()
+        {
+            self.rebuild_popover_contents(&popover);
+        }
+    }
+
+    fn submit_custom_hide_hours(&self) {
+        let raw = self
+            .ivars()
+            .hide_hours_field
+            .borrow()
+            .as_ref()
+            .map(|f| f.stringValue().to_string())
+            .unwrap_or_default();
+        match parse_hide_hours(&raw) {
+            Some(secs) => self.commit_hide(Some(secs)),
+            None => {
+                if let Some(ref err) = *self.ivars().hide_error_label.borrow() {
+                    err.setHidden(false);
+                }
+                if let Some(ref field) = *self.ivars().hide_hours_field.borrow()
+                    && let Some(win) = field.window()
+                {
+                    let _ = win.makeFirstResponder(Some(field));
+                }
+            }
+        }
+    }
+
+    fn show_hide_prompt(&self, entry: ActivePort) {
+        let Some(popover) = self.ivars().popover.borrow().clone() else {
+            return;
+        };
+        if !popover.isShown() {
+            return;
+        }
+        let mtm = self.mtm();
+        let field_delegate: &objc2::runtime::ProtocolObject<dyn NSTextFieldDelegate> =
+            objc2::runtime::ProtocolObject::from_ref(self);
+        let prompt = build_hide_prompt_content(mtm, self, field_delegate, &entry);
+        *self.ivars().pending_hide.borrow_mut() = Some(entry);
+        *self.ivars().hide_hours_field.borrow_mut() = Some(prompt.hours_field.clone());
+        *self.ivars().hide_error_label.borrow_mut() = Some(prompt.error_label);
+
+        let vc = NSViewController::new(mtm);
+        vc.setView(&prompt.view);
+        popover.setContentSize(prompt.size);
+        popover.setContentViewController(Some(&vc));
+
+        if let Some(win) = prompt.view.window() {
+            win.makeKeyWindow();
+            let _ = win.makeFirstResponder(Some(&prompt.hours_field));
+        }
+    }
+
+    fn commit_hide(&self, duration_secs: Option<u64>) {
+        let entry = self.ivars().pending_hide.borrow_mut().take();
+        self.clear_hide_prompt_state();
+        let Some(entry) = entry else { return };
+
+        let owner_id = entry.hide_key();
+        send_to_watcher(&UiToWatcher::Hide {
+            owner_id: owner_id.clone(),
+            label: entry.project_name.clone(),
+            duration_secs,
+        });
+
+        let remaining_empty = {
+            let mut st = shared_state().lock().unwrap();
+            st.entries.retain(|e| e.hide_key() != owner_id);
+            st.entries.is_empty()
+        };
+
+        if let Some(popover) = self.ivars().popover.borrow().clone()
+            && popover.isShown()
+        {
+            if remaining_empty {
+                unsafe { popover.performClose(None) };
+            } else {
+                self.rebuild_popover_contents(&popover);
+            }
+        }
+        schedule_ui_refresh();
     }
 
     fn rebuild_popover_contents(&self, popover: &NSPopover) {
@@ -517,6 +770,11 @@ impl AppController {
                             unsafe { pop.performClose(None) };
                         }
                     }
+                })
+            },
+            || {
+                Box::new(|entry| {
+                    schedule_open_hide_prompt(entry);
                 })
             },
         );
@@ -555,6 +813,7 @@ fn spawn_stdin_reader() {
                                     refresh_interval_secs,
                                     launch_at_login,
                                     diagnostics_text,
+                                    hidden_items,
                                     ..
                                 } => {
                                     let mut st = shared_state().lock().unwrap();
@@ -563,6 +822,7 @@ fn spawn_stdin_reader() {
                                     st.refresh_interval_secs = refresh_interval_secs;
                                     st.launch_at_login = launch_at_login;
                                     st.diagnostics_text = diagnostics_text;
+                                    st.hidden_items = hidden_items;
                                     drop(st);
                                     schedule_ui_refresh();
                                 }

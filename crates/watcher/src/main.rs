@@ -3,7 +3,7 @@ use port_menu_core::darwin::{
     acquire_instance_lock, cumulative_sleep_ticks, release_unused_heap,
 };
 use port_menu_core::ipc::{UiToWatcher, WatcherToUi};
-use port_menu_core::model::RefreshInterval;
+use port_menu_core::model::{RefreshInterval, unix_now_secs};
 use port_menu_core::scanner::{PortScanner, PortTracker};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
@@ -139,6 +139,7 @@ fn ui_binary_path() -> PathBuf {
 }
 
 fn build_state_msg(tracker: &PortTracker) -> WatcherToUi {
+    let now_secs = unix_now_secs();
     WatcherToUi::State {
         entries: tracker.entries.clone(),
         last_error: tracker.last_error.clone(),
@@ -146,6 +147,7 @@ fn build_state_msg(tracker: &PortTracker) -> WatcherToUi {
         refresh_interval_secs: tracker.config.refresh_interval().secs(),
         launch_at_login: is_launch_at_login_enabled(),
         diagnostics_text: tracker.diagnostics_snapshot(),
+        hidden_items: tracker.config.active_hidden_items(now_secs),
     }
 }
 
@@ -314,6 +316,27 @@ fn main() {
                         }
                         UiToWatcher::KillAll => {
                             if tracker.kill_all() {
+                                force_ui_sync = true;
+                            }
+                        }
+                        UiToWatcher::Hide {
+                            owner_id,
+                            label,
+                            duration_secs,
+                        } => {
+                            if tracker.hide_owner(&owner_id, &label, duration_secs) {
+                                force_ui_sync = true;
+                            }
+                        }
+                        UiToWatcher::Unhide { owner_id } => {
+                            if tracker.unhide_owner(&owner_id) {
+                                next_scan = Instant::now();
+                                force_ui_sync = true;
+                            }
+                        }
+                        UiToWatcher::UnhideAll => {
+                            if tracker.unhide_all() {
+                                next_scan = Instant::now();
                                 force_ui_sync = true;
                             }
                         }
