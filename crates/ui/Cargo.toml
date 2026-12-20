@@ -4,9 +4,18 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "port_menu_ui"
+path = "src/lib.rs"
+
 [[bin]]
 name = "port-menu-ui"
 path = "src/main.rs"
+
+[[test]]
+name = "headless_ui"
+path = "tests/headless_ui.rs"
+harness = false
 
 [dependencies]
 libc = "0.2"
@@ -71,4 +80,15 @@ objc2-app-kit = { version = "0.3", features = [
     "NSWindow",
     "NSWorkspace",
     "objc2-core-foundation",
+] }
+
+[dev-dependencies]
+objc2-foundation = { version = "0.3", features = ["NSData"] }
+objc2-app-kit = { version = "0.3", features = [
+    "NSAppearance",
+    "NSBitmapImageRep",
+    "NSClipView",
+    "NSColorSpace",
+    "NSGraphics",
+    "NSImageRep",
 ] }
