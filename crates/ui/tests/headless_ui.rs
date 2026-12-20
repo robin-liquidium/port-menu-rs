@@ -88,7 +88,7 @@ impl HeadlessWindowHost {
         let root_bounds = self.root_view.bounds();
         assert!(root_bounds.size.width > 0.0 && root_bounds.size.height > 0.0);
 
-        fn walk(root: &NSView, root_bounds: CGRect, view: &NSView, inside_clip: bool) {
+        fn walk(root: &NSView, root_bounds: CGRect, view: &NSView, clip_doc: Option<&NSView>) {
             if view.isHidden() {
                 return;
             }
@@ -105,30 +105,60 @@ impl HeadlessWindowHost {
                 "negative size: {frame:?}"
             );
 
+            let tol = 1.0;
             let is_root = std::ptr::eq(view as *const NSView, root as *const NSView);
-            if !inside_clip && !is_root && frame.size.width > 0.0 && frame.size.height > 0.0 {
-                let rect = view.convertRect_toView(view.bounds(), Some(root));
-                let tol = 1.0;
-                assert!(
-                    rect.origin.x >= root_bounds.origin.x - tol
-                        && rect.origin.x + rect.size.width
-                            <= root_bounds.origin.x + root_bounds.size.width + tol
-                        && rect.origin.y >= root_bounds.origin.y - tol
-                        && rect.origin.y + rect.size.height
-                            <= root_bounds.origin.y + root_bounds.size.height + tol,
-                    "subview overflows root bounds: {rect:?} vs {root_bounds:?}"
-                );
+            if !is_root && frame.size.width > 0.0 && frame.size.height > 0.0 {
+                if let Some(doc) = clip_doc {
+                    let is_doc = std::ptr::eq(view as *const NSView, doc as *const NSView);
+                    if !is_doc {
+                        let doc_bounds = doc.bounds();
+                        let rect = view.convertRect_toView(view.bounds(), Some(doc));
+                        assert!(
+                            rect.origin.x >= doc_bounds.origin.x - tol
+                                && rect.origin.x + rect.size.width
+                                    <= doc_bounds.origin.x + doc_bounds.size.width + tol
+                                && rect.origin.y >= doc_bounds.origin.y - tol
+                                && rect.origin.y + rect.size.height
+                                    <= doc_bounds.origin.y + doc_bounds.size.height + tol,
+                            "scroll descendant overflows document bounds: {rect:?} vs {doc_bounds:?}"
+                        );
+                    }
+                    let rect_in_root = view.convertRect_toView(view.bounds(), Some(root));
+                    assert!(
+                        rect_in_root.origin.x >= root_bounds.origin.x - tol
+                            && rect_in_root.origin.x + rect_in_root.size.width
+                                <= root_bounds.origin.x + root_bounds.size.width + tol,
+                        "scroll descendant overflows root width: {rect_in_root:?} vs {root_bounds:?}"
+                    );
+                } else {
+                    let rect = view.convertRect_toView(view.bounds(), Some(root));
+                    assert!(
+                        rect.origin.x >= root_bounds.origin.x - tol
+                            && rect.origin.x + rect.size.width
+                                <= root_bounds.origin.x + root_bounds.size.width + tol
+                            && rect.origin.y >= root_bounds.origin.y - tol
+                            && rect.origin.y + rect.size.height
+                                <= root_bounds.origin.y + root_bounds.size.height + tol,
+                        "subview overflows root bounds: {rect:?} vs {root_bounds:?}"
+                    );
+                }
             }
 
-            let next_inside_clip = inside_clip || view.downcast_ref::<NSClipView>().is_some();
+            if let Some(clip) = view.downcast_ref::<NSClipView>()
+                && let Some(doc_view) = clip.documentView()
+            {
+                walk(root, root_bounds, &doc_view, Some(&doc_view));
+                return;
+            }
+
             let subviews = view.subviews();
             for i in 0..subviews.count() {
                 let sub = subviews.objectAtIndex(i);
-                walk(root, root_bounds, &sub, next_inside_clip);
+                walk(root, root_bounds, &sub, clip_doc);
             }
         }
 
-        walk(&self.root_view, root_bounds, &self.root_view, false);
+        walk(&self.root_view, root_bounds, &self.root_view, None);
     }
 
     fn collect_labels(&self) -> Vec<String> {

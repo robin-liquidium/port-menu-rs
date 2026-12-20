@@ -25,7 +25,7 @@ The release workflow loads them into an ephemeral keychain inside `$RUNNER_TEMP`
    ./scripts/build-app.sh
    python3 scripts/release.py --verify-dmg
    ```
-3. Merge to `main` and wait for the `Checks` workflow to pass on that commit.
+3. Merge to `main` and wait for the `CI` workflow (`checks` and `package` jobs) to pass on that commit.
 4. Fetch `origin/main` and create + push an immutable annotated tag on `origin/main` matching `vMAJOR.MINOR.PATCH`:
    ```bash
    git fetch origin main
