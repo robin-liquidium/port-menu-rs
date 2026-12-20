@@ -39,12 +39,21 @@ impl ActivePort {
         format!("http://localhost:{}", self.port)
     }
 
+    /// Stable identifier used when hiding this server from the menu bar.
+    pub fn hide_key(&self) -> String {
+        self.owner_id
+            .clone()
+            .unwrap_or_else(|| format!("port:{}", self.port))
+    }
+
     pub fn is_hidden_service(&self, extra_hidden: &[String]) -> bool {
-        let Some(ref owner) = self.owner_id else {
-            return false;
-        };
-        DEFAULT_HIDDEN_OWNER_IDS.contains(&owner.as_str())
-            || extra_hidden.iter().any(|h| h == owner)
+        if let Some(ref owner) = self.owner_id
+            && DEFAULT_HIDDEN_OWNER_IDS.contains(&owner.as_str())
+        {
+            return true;
+        }
+        let key = self.hide_key();
+        extra_hidden.iter().any(|h| h == &key)
     }
 }
 
@@ -134,6 +143,48 @@ pub fn format_uptime(start_time_secs: i64, now_secs: i64) -> String {
     format!("{}d {}h", h / 24, h % 24)
 }
 
+pub fn format_remaining(until_unix_secs: i64, now_secs: i64) -> String {
+    let rem = (until_unix_secs - now_secs).max(0);
+    if rem < 60 {
+        return "<1m left".to_string();
+    }
+    let m = (rem + 59) / 60;
+    if m < 60 {
+        return format!("{m}m left");
+    }
+    let h = m / 60;
+    if h < 24 {
+        let mins = m % 60;
+        if mins == 0 {
+            return format!("{h}h left");
+        }
+        return format!("{h}h {mins}m left");
+    }
+    let d = h / 24;
+    let hrs = h % 24;
+    if hrs == 0 {
+        format!("{d}d left")
+    } else {
+        format!("{d}d {hrs}h left")
+    }
+}
+
+/// Parse a user-entered duration in hours (accepting `.` or `,` decimals) into seconds.
+/// Returns `None` for invalid, non-positive, or unreasonably large (>10 years) inputs.
+pub fn parse_hide_hours(raw: &str) -> Option<u64> {
+    const MAX_HOURS: f64 = 87_600.0; // 10 years
+    let normalized = raw.trim().replace(',', ".");
+    if normalized.is_empty() {
+        return None;
+    }
+    let hours: f64 = normalized.parse().ok()?;
+    if !hours.is_finite() || hours <= 0.0 || hours > MAX_HOURS {
+        return None;
+    }
+    let secs = (hours * 3600.0).round() as u64;
+    Some(secs.max(60))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,5 +217,31 @@ mod tests {
         let vals: Vec<u64> = RefreshInterval::ALL.iter().map(|i| i.secs()).collect();
         assert_eq!(vals, vec![2, 5, 10, 30]);
         assert_eq!(RefreshInterval::default(), RefreshInterval::Normal);
+    }
+
+    #[test]
+    fn parse_hide_hours_handles_valid_and_invalid_inputs() {
+        assert_eq!(parse_hide_hours("1"), Some(3600));
+        assert_eq!(parse_hide_hours(" 24 "), Some(86_400));
+        assert_eq!(parse_hide_hours("0.5"), Some(1800));
+        assert_eq!(parse_hide_hours("1,5"), Some(5400));
+        assert_eq!(parse_hide_hours("0.01"), Some(60));
+        assert_eq!(parse_hide_hours(""), None);
+        assert_eq!(parse_hide_hours("0"), None);
+        assert_eq!(parse_hide_hours("-2"), None);
+        assert_eq!(parse_hide_hours("abc"), None);
+        assert_eq!(parse_hide_hours("NaN"), None);
+        assert_eq!(parse_hide_hours("999999"), None);
+    }
+
+    #[test]
+    fn remaining_time_formatting() {
+        let now = 1_700_000_000;
+        assert_eq!(format_remaining(now + 30, now), "<1m left");
+        assert_eq!(format_remaining(now + 600, now), "10m left");
+        assert_eq!(format_remaining(now + 7200, now), "2h left");
+        assert_eq!(format_remaining(now + 5400, now), "1h 30m left");
+        assert_eq!(format_remaining(now + 86_400, now), "1d left");
+        assert_eq!(format_remaining(now + 90_000, now), "1d 1h left");
     }
 }
