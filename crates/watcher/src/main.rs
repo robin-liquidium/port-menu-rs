@@ -231,12 +231,8 @@ fn main() {
                 // Brief settle delay after macOS wakes from sleep.
                 next_scan = Instant::now() + Duration::from_millis(1500);
             } else {
-                let timed_before = tracker.config.hidden_until.len();
                 let scan_res = scanner.scan();
                 let changed = tracker.apply_scan(scan_res);
-                if tracker.config.hidden_until.len() < timed_before {
-                    let _ = tracker.config.persist_pruned_hides(unix_now_secs());
-                }
                 // Match Robin's fork: hide menu bar item whenever filtered entries are empty.
                 let should_show_ui = !tracker.entries.is_empty();
 

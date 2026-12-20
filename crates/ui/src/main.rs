@@ -473,11 +473,21 @@ define_class!(
                 let hidden_menu = NSMenu::new(mtm);
                 hidden_menu.setAutoenablesItems(false);
                 for h in &state.hidden_items {
+                    let duplicate_label = state
+                        .hidden_items
+                        .iter()
+                        .filter(|other| other.label.eq_ignore_ascii_case(&h.label))
+                        .count()
+                        > 1;
                     let suffix = match h.until_unix_secs {
                         None => "Forever".to_string(),
                         Some(until) => format_remaining(until, now_secs),
                     };
-                    let title = format!("Unhide {} ({suffix})", h.label);
+                    let title = if duplicate_label {
+                        format!("Unhide {} [{}] ({suffix})", h.label, h.owner_id)
+                    } else {
+                        format!("Unhide {} ({suffix})", h.label)
+                    };
                     let item = unsafe {
                         NSMenuItem::initWithTitle_action_keyEquivalent(
                             mtm.alloc(),

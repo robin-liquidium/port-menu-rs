@@ -177,7 +177,7 @@ impl UserConfig {
         })
     }
 
-    fn apply_hide_owner(
+    pub fn apply_hide_owner(
         cfg: &mut Self,
         owner_id: &str,
         label: &str,
@@ -228,39 +228,29 @@ impl UserConfig {
         })
     }
 
-    fn apply_unhide_owner(cfg: &mut Self, owner_id: &str, now_secs: i64) {
+    pub fn apply_unhide_owner(cfg: &mut Self, owner_id: &str, now_secs: i64) {
         cfg.prune_expired_hides(now_secs);
         cfg.hidden_owner_ids.retain(|h| h != owner_id);
         cfg.hidden_until.retain(|h| h.owner_id != owner_id);
         cfg.hidden_labels.remove(owner_id);
     }
 
+    pub fn apply_unhide_all(cfg: &mut Self) {
+        cfg.hidden_owner_ids.clear();
+        cfg.hidden_until.clear();
+        cfg.hidden_labels.clear();
+    }
+
     pub fn persist_unhide_all(&mut self) -> io::Result<()> {
         let Some(path) = Self::config_path() else {
-            self.hidden_owner_ids.clear();
-            self.hidden_until.clear();
-            self.hidden_labels.clear();
+            Self::apply_unhide_all(self);
             return Ok(());
         };
         self.persist_unhide_all_at(&path)
     }
 
     pub fn persist_unhide_all_at(&mut self, path: &Path) -> io::Result<()> {
-        self.mutate_and_persist(path, |cfg| {
-            cfg.hidden_owner_ids.clear();
-            cfg.hidden_until.clear();
-            cfg.hidden_labels.clear();
-        })
-    }
-
-    pub fn persist_pruned_hides(&mut self, now_secs: i64) -> io::Result<()> {
-        let Some(path) = Self::config_path() else {
-            self.prune_expired_hides(now_secs);
-            return Ok(());
-        };
-        self.mutate_and_persist(&path, |cfg| {
-            cfg.prune_expired_hides(now_secs);
-        })
+        self.mutate_and_persist(path, Self::apply_unhide_all)
     }
 
     fn write_atomic(path: &Path, cfg: &Self) -> io::Result<()> {

@@ -477,22 +477,7 @@ impl PortTracker {
             .persist_hide_owner(owner_id, label, until, now_secs)
             .is_err()
         {
-            // Even if disk write fails (e.g. corrupt manual config.json), hide in memory for this session.
-            match until {
-                None => {
-                    if !self.config.hidden_owner_ids.iter().any(|h| h == owner_id) {
-                        self.config.hidden_owner_ids.push(owner_id.to_string());
-                    }
-                }
-                Some(ts) => {
-                    self.config.hidden_until.retain(|h| h.owner_id != owner_id);
-                    self.config.hidden_until.push(crate::config::TimedHiddenOwner {
-                        owner_id: owner_id.to_string(),
-                        label: (!label.trim().is_empty()).then(|| label.to_string()),
-                        until_unix_secs: ts,
-                    });
-                }
-            }
+            UserConfig::apply_hide_owner(&mut self.config, owner_id, label, until, now_secs);
         }
         self.entries.retain(|e| e.hide_key() != owner_id);
         true
@@ -500,12 +485,16 @@ impl PortTracker {
 
     pub fn unhide_owner(&mut self, owner_id: &str) -> bool {
         let now_secs = unix_now_secs();
-        let _ = self.config.persist_unhide_owner(owner_id, now_secs);
+        if self.config.persist_unhide_owner(owner_id, now_secs).is_err() {
+            UserConfig::apply_unhide_owner(&mut self.config, owner_id, now_secs);
+        }
         true
     }
 
     pub fn unhide_all(&mut self) -> bool {
-        let _ = self.config.persist_unhide_all();
+        if self.config.persist_unhide_all().is_err() {
+            UserConfig::apply_unhide_all(&mut self.config);
+        }
         true
     }
 
